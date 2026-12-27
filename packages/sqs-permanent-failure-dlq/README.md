@@ -43,6 +43,22 @@ const processor = new SQSBatchProcessor(
 export const handler = processor.process;
 ```
 
+### Batch concurrency
+
+By default the handler sends one batch of up to 10 messages at a time.
+Set `maxConcurrency` to limit how many batch requests can be in flight during
+one call to `handleRejections`. It accepts a positive safe integer and falls
+back to 1 for other values.
+
+```ts
+const failureHandler = new PermanentFailureDLQHandler(queueUrl, { maxConcurrency: 3 });
+```
+
+Concurrent requests can arrive out of order. Keep the default if send order matters.
+If a send throws or rejects, the handler waits for outstanding requests without
+sending any more batches. As before, it reports all permanent failures for retry,
+including messages already sent to the dead-letter queue.
+
 ### Custom SQS Client
 
 By default, every instance of the handler will instantiate a new SQS client.
@@ -60,5 +76,5 @@ const sqs = new SQSClient({
 
 const queueUrl = 'https://queue.amazonaws.com/80398EXAMPLE/MyQueue'; // your queue url
 
-const nonRetryableErrorHandler = new PermanentFailureDLQHandler(queueUrl, sqs);
+const nonRetryableErrorHandler = new PermanentFailureDLQHandler(queueUrl, { client: sqs });
 ```

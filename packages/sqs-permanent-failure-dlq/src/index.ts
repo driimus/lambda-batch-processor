@@ -24,19 +24,25 @@ export class PermanentFailureDLQHandler implements PermanentFailureHandler<SQSEv
   protected logger: Logger | undefined;
 
   #client: SQSClient | undefined;
+  readonly #maxConcurrency: number;
 
   constructor(
     public readonly queueUrl: string,
     {
       client,
       logger,
+      maxConcurrency = 1,
     }: {
       client?: SQSClient;
       logger?: Logger;
+      /** Maximum in-flight batch sends per invocation. Defaults to one. */
+      maxConcurrency?: number;
     } = {},
   ) {
     this.#client = client;
     this.logger = logger;
+    this.#maxConcurrency =
+      Number.isSafeInteger(maxConcurrency) && maxConcurrency > 0 ? maxConcurrency : 1;
   }
 
   protected get client() {
@@ -47,9 +53,14 @@ export class PermanentFailureDLQHandler implements PermanentFailureHandler<SQSEv
   async handleRejections(
     accumulator: FailureAccumulator<ProcessableRecord<SQSEvent>>,
   ): Promise<void> {
-    const messageBatches = Failure.toMessageBatch(accumulator.permanentFailures[Symbol.iterator]());
+    const { permanentFailures } = accumulator;
+    const messageBatches = Failure.toMessageBatch(permanentFailures.values());
+    const batchCount = Math.ceil(permanentFailures.length / MAX_BATCH_SIZE);
+    const concurrency = Math.min(this.#maxConcurrency, batchCount);
 
-    try {
+    // All workers share the generator. A send failure exits the for-of loop,
+    // closing the generator so other workers cannot take another batch.
+    const sendBatches = async () => {
       for (const Entries of messageBatches) {
         await this.client.send(
           new SendMessageBatchCommand({
@@ -58,8 +69,12 @@ export class PermanentFailureDLQHandler implements PermanentFailureHandler<SQSEv
           }),
         );
       }
-    } catch (error) {
-      this.logger?.error(error, 'Failed handling permanent failures');
+    };
+
+    const results = await Promise.allSettled(Array.from({ length: concurrency }, sendBatches));
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure) {
+      this.logger?.error(failure.reason, 'Failed handling permanent failures');
       /**
        * TODO: the java powertools fail everything to re-process the entire batch
        * in this case.
